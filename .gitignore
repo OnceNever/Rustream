@@ -1,0 +1,16 @@
+/target/
+/node_modules/
+/dist/
+/src-tauri/gen/
+*.log
+.env
+
+/Rustream.exe
+
+/release/
+
+/config.json
+/history.json
+/queue.json
+/logs/
+.rustream-*

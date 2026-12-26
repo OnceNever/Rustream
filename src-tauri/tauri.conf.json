@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Rustream",
+  "version": "1.0.0",
+  "identifier": "com.rustream.desktop",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "beforeBuildCommand": "npm run build",
+    "devUrl": "http://localhost:1420",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [{
+      "label": "main", "title": "Rustream · 视频下载器", "width": 1140, "height": 760,
+      "minWidth": 880, "minHeight": 580, "resizable": true, "center": true
+    }],
+    "security": {
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: data:; connect-src ipc: http://ipc.localhost"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "icon": ["icons/32x32.png","icons/128x128.png","icons/icon.png","icons/icon.ico"],
+    "shortDescription": "Rustream 视频下载器",
+    "longDescription": "原生 Rust HLS 下载与 FFmpeg 无损封装"
+  }
+}
