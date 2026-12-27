@@ -1,9 +1,13 @@
 # 更新日志
 
-## 未发布
+## v1.0.1 · 2026-12-27
 
 - 修复空队列正常退出后，新任务需要手动启动的问题。升级时忽略旧版空队列留下的暂停标记。
 - 单独保存手动暂停状态。重启后恢复的未完成任务仍需手动启动，暂停期间添加任务会显示操作提示。
+
+### Windows 安装
+
+下载 [Rustream_1.0.1_x64-setup.exe](https://github.com/OnceNever/Rustream/releases/download/v1.0.1/Rustream_1.0.1_x64-setup.exe)，适用于 Windows 10 / 11 x64。安装包未签名，不包含 FFmpeg。已有用户可继续使用原来的 FFmpeg 路径。
 
 ## v1.0.0 · 2026-12-27
 

@@ -1,4 +1,4 @@
-# Rustream 1.0.0 🦀
+# Rustream 1.0.1 🦀
 
 Rust 原生 HLS 视频下载器。以 M3U8Downloader 2.0 的功能与交互为迁移基线，全新的独立应用，不调用 N_m3u8DL-CLI。FFmpeg 仅处理已经由 Rust 下载完成的本地分片，执行无损 MP4 封装。
 
@@ -6,7 +6,7 @@ Rust 原生 HLS 视频下载器。以 M3U8Downloader 2.0 的功能与交互为�
 
 ## 下载与运行
 
-从 [GitHub Releases](https://github.com/OnceNever/Rustream/releases) 下载 Windows x64 安装包。也可以从源码构建后直接运行 target/release/rustream-desktop.exe。FFmpeg 仍需单独安装并在设置中指定路径。详见 [更新日志](CHANGELOG.md)。
+下载 [Windows x64 安装包](https://github.com/OnceNever/Rustream/releases/download/v1.0.1/Rustream_1.0.1_x64-setup.exe)，或在 [GitHub Releases](https://github.com/OnceNever/Rustream/releases) 查看所有版本。也可以从源码构建后直接运行 target/release/rustream-desktop.exe。FFmpeg 仍需单独安装并在设置中指定路径。详见 [更新日志](CHANGELOG.md)。
 
 ## Windows 本地开发
 

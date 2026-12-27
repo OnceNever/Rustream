@@ -4,5 +4,5 @@ members = ["crates/rustream-core", "src-tauri"]
 default-members = ["crates/rustream-core"]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
