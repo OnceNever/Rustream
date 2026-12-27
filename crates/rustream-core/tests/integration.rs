@@ -141,3 +141,66 @@ async fn native_hls_real_media_and_queue(){
     assert!(native.download(&ticket(output.path(),"保留",url("sample.m3u8"),false),&cfg.downloader,CancellationToken::new(),sink).await.is_err());
     assert!(!std::fs::read_dir(output.path()).unwrap().any(|e|e.unwrap().file_name().to_string_lossy().starts_with(".rustream-")));
 }
+
+#[tokio::test]
+async fn empty_queue_restart_dispatches_the_first_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let app = App::new(data.clone()).unwrap();
+    assert!(!app.snapshot().paused);
+    app.shutdown().await;
+    drop(app);
+
+    let reopened = App::new(data).unwrap();
+    let server = serve(Arc::new(HashMap::new())).await;
+    reopened.submit(vec![ticket(dir.path(), "new", format!("{}/slow.m3u8", server.url), false)]).unwrap();
+    let state = reopened.snapshot();
+    assert!(!state.paused);
+    assert_eq!(state.jobs[0].state, Phase::Active);
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn legacy_empty_queue_ignores_shutdown_pause() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("queue.json"), r#"{"jobs":[],"paused":true}"#).unwrap();
+    let app = App::new(dir.path().to_owned()).unwrap();
+    assert!(!app.snapshot().paused);
+}
+
+#[tokio::test]
+async fn explicit_pause_survives_restart_until_resumed() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let app = App::new(data.clone()).unwrap();
+    app.set_paused(true);
+    app.shutdown().await;
+    drop(app);
+
+    let app = App::new(data).unwrap();
+    let server = serve(Arc::new(HashMap::new())).await;
+    app.submit(vec![ticket(dir.path(), "manual", format!("{}/slow.m3u8", server.url), false)]).unwrap();
+    assert!(app.snapshot().paused);
+    assert_eq!(app.snapshot().jobs[0].state, Phase::Waiting);
+    app.set_paused(false);
+    assert_eq!(app.snapshot().jobs[0].state, Phase::Active);
+    app.shutdown().await;
+}
+
+#[tokio::test]
+async fn recovery_pause_ends_when_last_restored_job_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let app = App::new(data.clone()).unwrap();
+    let server = serve(Arc::new(HashMap::new())).await;
+    app.submit(vec![ticket(dir.path(), "restored", format!("{}/slow.m3u8", server.url), false)]).unwrap();
+    app.shutdown().await;
+    drop(app);
+
+    let app = App::new(data).unwrap();
+    let restored = app.snapshot();
+    assert!(restored.paused);
+    assert_eq!(restored.jobs[0].state, Phase::Waiting);
+    app.cancel(&restored.jobs[0].ticket.id).unwrap();
+    assert!(!app.snapshot().paused);
+}

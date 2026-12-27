@@ -6,9 +6,13 @@ use tokio_util::sync::CancellationToken;
 
 #[derive(Default,Serialize,Deserialize)]
 #[serde(default,rename_all="camelCase")]
-struct SavedQueue { jobs:Vec<Job>, paused:bool }
+struct SavedQueue { jobs:Vec<Job>, user_paused:bool }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PauseReason { Manual, Recovery }
+
 struct Inner {
-    config:Config, jobs:Vec<Job>, history:Vec<HistoryEntry>, paused:bool, closing:bool,
+    config:Config, jobs:Vec<Job>, history:Vec<HistoryEntry>, pause:Option<PauseReason>, closing:bool,
     tokens:HashMap<String,CancellationToken>, warning:String,
 }
 pub struct App { store:Store, inner:Mutex<Inner>, engine:Arc<dyn DownloadEngine> }
@@ -26,18 +30,26 @@ impl App {
             j.ticket.replace=false;j.error=String::new();j.progress=Progress::default();j.stopping=false;
         }
         let mut history:Vec<HistoryEntry>=store.read("history.json")?;history.truncate(200);
-        let paused=queue.paused||!jobs.is_empty();
-        Ok(Arc::new(Self{store,engine,inner:Mutex::new(Inner{config,jobs,history,paused,closing:false,tokens:HashMap::new(),warning:String::new()})}))
+        // Older versions saved paused=true on every exit, even with an empty queue.
+        // Only an explicit user pause should survive independently of pending work.
+        let pause = if queue.user_paused {
+            Some(PauseReason::Manual)
+        } else if !jobs.is_empty() {
+            Some(PauseReason::Recovery)
+        } else {
+            None
+        };
+        Ok(Arc::new(Self{store,engine,inner:Mutex::new(Inner{config,jobs,history,pause,closing:false,tokens:HashMap::new(),warning:String::new()})}))
     }
     pub fn snapshot(&self)->Snapshot{
         let i=self.inner.lock().unwrap();
-        Snapshot{config:i.config.clone(),jobs:i.jobs.clone(),history:i.history.clone(),paused:i.paused,data_dir:self.store.dir.to_string_lossy().into_owned(),warning:i.warning.clone()}
+        Snapshot{config:i.config.clone(),jobs:i.jobs.clone(),history:i.history.clone(),paused:i.pause.is_some(),data_dir:self.store.dir.to_string_lossy().into_owned(),warning:i.warning.clone()}
     }
     fn persist(&self,i:&mut Inner) {
         let q=SavedQueue {jobs:i.jobs.iter().filter(|j|j.state.pending()).map(|j|{
             let mut x=j.clone();if x.state==Phase::Active{x.state=Phase::Waiting;}
             x.ticket.replace=false;x.progress=Progress::default();x.stopping=false;x.error.clear();x
-        }).collect(),paused:i.paused};
+        }).collect(),user_paused:i.pause == Some(PauseReason::Manual)};
         if self.store.write("queue.json",&q).is_err(){i.warning="未完成任务保存失败，退出前请检查数据目录".into();}
     }
     fn persist_config(&self,i:&mut Inner)->Result<()> {self.store.write("config.json",&i.config)}
@@ -75,7 +87,9 @@ impl App {
         drop(i);self.pump();Ok(())
     }
     pub fn set_paused(self:&Arc<Self>,paused:bool) {
-        let mut i=self.inner.lock().unwrap();i.paused=paused;self.persist(&mut i);drop(i);self.pump();
+        let mut i=self.inner.lock().unwrap();
+        i.pause = paused.then_some(PauseReason::Manual);
+        self.persist(&mut i);drop(i);self.pump();
     }
     pub fn submit(self:&Arc<Self>,mut tickets:Vec<Ticket>)->Result<()> {
         if tickets.is_empty(){bail!("没有可提交的任务")}
@@ -119,6 +133,9 @@ impl App {
             if let Some(t)=i.tokens.get(id){t.cancel();}
         }else{
             i.jobs[ix].state=Phase::Cancelled;
+            if i.pause == Some(PauseReason::Recovery) && !i.jobs.iter().any(|j| j.state.pending()) {
+                i.pause = None;
+            }
             let job=i.jobs[ix].clone();self.record(&mut i,&job);self.persist(&mut i);
         }
         drop(i);self.pump();Ok(())
@@ -162,7 +179,7 @@ impl App {
     }
     pub fn begin_shutdown(&self) {
         let mut i=self.inner.lock().unwrap();
-        i.closing=true;i.paused=true;
+        i.closing=true;
         self.persist(&mut i);
         for token in i.tokens.values(){token.cancel();}
     }
@@ -173,7 +190,7 @@ impl App {
     }
     pub fn pump(self:&Arc<Self>){
         let mut i=self.inner.lock().unwrap();
-        if i.closing||i.paused{return}
+        if i.closing||i.pause.is_some(){return}
         while i.tokens.len()<i.config.downloader.max_concurrent {
             let Some(ix)=i.jobs.iter().position(|j|j.state==Phase::Waiting)else{break};
             let cfg=i.config.downloader.clone();let job=&mut i.jobs[ix];

@@ -115,7 +115,9 @@ async function submit(){
       tickets.push({pageUrl:batch.value?r.url:parsedSource,mediaUrl:r.url,lineName:r.name,fileName:n,saveDir:saveDir.value.trim(),replace})
     }
     await invoke('submit',{tickets})
-    fileName.value='';filter.value='all';navigate('tasks');showToast('已加入 '+tickets.length+' 个任务');await refresh()
+    fileName.value='';filter.value='all';navigate('tasks');await refresh()
+    const message='已加入 '+tickets.length+' 个任务'
+    showToast(snap.value.paused ? message+'，队列已暂停，点击「启动队列」开始下载' : message)
   }catch(e){showToast(pretty(e))}finally{submitting.value=false}
 }
 function displayURL(s:string){try{const u=new URL(s);return u.host+u.pathname}catch{return s}}
@@ -178,7 +180,7 @@ onUnmounted(()=>{clearInterval(poll);clearTimeout(toastTimer);window.removeEvent
     <main v-if="snap" class="main">
       <div v-if="snap.warning" class="warning">{{snap.warning}}</div>
       <section v-if="page==='tasks'" class="page">
-        <header class="heading"><div><h1>下载队列</h1><p>管理下载顺序、并发与任务进度</p></div><button class="primary" @click="navigate('new')">＋ 新建任务</button></header>
+        <header class="heading"><div><h1>下载队列</h1><p>{{snap.paused?'队列已暂停，点击「启动队列」开始等待中的任务':'管理下载顺序、并发与任务进度'}}</p></div><button class="primary" @click="navigate('new')">＋ 新建任务</button></header>
         <div class="stats"><div><span>总下载速度</span><strong class="mint">{{size(totalSpeed)}}/s</strong><svg class="speed-chart" viewBox="0 0 150 30" preserveAspectRatio="none"><polyline :points="chart" fill="none" stroke="currentColor" stroke-width="1.4"/></svg></div><div><span>正在运行</span><strong>{{active.length}} <small>/ {{snap.config.downloader.maxConcurrent}}</small></strong></div><div><span>等待任务</span><strong>{{waiting.length}}</strong></div></div>
         <div class="toolbar"><div class="filters"><button v-for="f in filters" :key="f.key" :class="{selected:filter===f.key}" @click="filter=f.key">{{f.label}} <small>{{jobs.filter(j=>f.key==='all'||group(j)===f.key).length}}</small></button></div><div class="inline"><span class="muted">并发</span><button class="square" :disabled="snap.config.downloader.maxConcurrent===1" @click="setLimit(snap.config.downloader.maxConcurrent-1)">−</button><strong>{{snap.config.downloader.maxConcurrent}}</strong><button class="square" :disabled="snap.config.downloader.maxConcurrent===5" @click="setLimit(snap.config.downloader.maxConcurrent+1)">+</button><button @click="run('set_paused',{paused:!snap.paused})" :class="{accent:snap.paused}">{{snap.paused?'启动队列':'暂停队列'}}</button></div></div>
         <div class="panel taskpanel">
