@@ -84,7 +84,7 @@ pub fn now()->String { Local::now().format("%Y-%m-%d %H:%M:%S").to_string() }
 #[serde(default,rename_all="camelCase")]
 pub struct Progress {
     pub stage: String, pub percent:f64, pub bytes:u64, pub speed:f64,
-    pub parts:usize, pub total_parts:usize, pub retries:u64,
+    pub reused:usize, pub damaged:usize, pub parts:usize, pub total_parts:usize, pub retries:u64,
     pub timeouts:u64, pub elapsed_seconds:f64, pub idle_seconds:u64, pub message:String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]

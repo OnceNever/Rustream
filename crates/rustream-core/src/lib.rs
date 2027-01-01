@@ -1,3 +1,4 @@
+mod resume;
 pub mod app;
 pub mod hls;
 pub mod model;

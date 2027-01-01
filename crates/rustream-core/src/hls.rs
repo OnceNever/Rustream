@@ -6,7 +6,9 @@ use cbc::cipher::{block_padding::Pkcs7,BlockDecryptMut,KeyIvInit};
 use futures_util::{stream,StreamExt,TryStreamExt};
 use reqwest::{header::{HeaderMap,HeaderValue,CONTENT_RANGE,LOCATION,RANGE},Client,Response,StatusCode};
 use std::{collections::{BTreeMap,HashMap},path::{Path,PathBuf},sync::{Arc,Mutex,atomic::{AtomicU64,AtomicUsize,Ordering}},time::{Duration,Instant}};
-use tempfile::{Builder,NamedTempFile};
+use tempfile::NamedTempFile;
+use crate::resume;
+use sha2::{Digest,Sha256};
 use tokio::io::AsyncWriteExt;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -24,7 +26,7 @@ struct Resource {url:Url, range:Option<ByteRange>, encryption:Option<Encryption>
 #[derive(Debug,Clone)]
 struct Segment {res:Resource,duration:f64,map:Option<usize>,discontinuity:bool}
 #[derive(Debug)]
-struct Media {segments:Vec<Segment>,maps:Vec<Resource>}
+struct Media {sequence:u64,segments:Vec<Segment>,maps:Vec<Resource>}
 #[derive(Debug,Clone)]
 struct Variant {url:Url, bandwidth:u64, audio:Option<String>}
 #[derive(Debug)]
@@ -89,7 +91,7 @@ fn parse_playlist(text:&str,base:&Url)->Result<Playlist>{
         if out.variants.is_empty(){bail!("主清单没有可用的普通视频线路")}
         return Ok(Playlist::Master(out))
     }
-    let mut out=Media{segments:Vec::new(),maps:Vec::new()};
+    let mut out=Media{sequence:0,segments:Vec::new(),maps:Vec::new()};
     let mut sequence=0u64;let mut duration=None;let mut byte_range=None::<String>;let mut previous=None;
     let mut previous_map=None;let mut map=None;let mut key=None::<(Url,Option<[u8;16]>)>;let mut discontinuity=false;let mut end=false;
     for line in text.lines().map(str::trim).filter(|s|!s.is_empty()) {
@@ -137,6 +139,7 @@ fn parse_playlist(text:&str,base:&Url)->Result<Playlist>{
     }
     if !end {bail!("第一版仅支持已结束的点播清单，不支持持续直播录制")}
     if out.segments.is_empty(){bail!("清单没有媒体分片")}
+    out.sequence=sequence;
     Ok(Playlist::Media(out))
 }
 
@@ -213,21 +216,21 @@ impl Http {
 }
 pub type ProgressSink=Arc<dyn Fn(Progress)+Send+Sync>;
 struct Tracker {
-    start:Instant,bytes:AtomicU64,parts:AtomicUsize,total:AtomicUsize,retries:AtomicU64,timeouts:AtomicU64,stage:Mutex<String>,
+    start:Instant,received:AtomicU64,reused:AtomicUsize,damaged:AtomicUsize,bytes:AtomicU64,parts:AtomicUsize,total:AtomicUsize,retries:AtomicU64,timeouts:AtomicU64,stage:Mutex<String>,
 }
 impl Tracker{
-    fn new()->Self {Self{start:Instant::now(),bytes:0.into(),parts:0.into(),total:0.into(),retries:0.into(),timeouts:0.into(),stage:Mutex::new("读取清单".into())}}
+    fn new()->Self {Self{start:Instant::now(),received:0.into(),reused:0.into(),damaged:0.into(),bytes:0.into(),parts:0.into(),total:0.into(),retries:0.into(),timeouts:0.into(),stage:Mutex::new("读取清单".into())}}
     fn stage(&self,s:&str){*self.stage.lock().unwrap()=s.to_owned();}
     fn update(&self,speed:f64,idle:u64)->Progress{
         let parts=self.parts.load(Ordering::Relaxed);let total=self.total.load(Ordering::Relaxed);let stage=self.stage.lock().unwrap().clone();
-        Progress{percent:if total==0{0.0}else{(99.0*parts as f64/total as f64).min(99.0)},bytes:self.bytes.load(Ordering::Relaxed),speed:if stage=="下载中"{speed}else{0.0},parts,total_parts:total,retries:self.retries.load(Ordering::Relaxed),timeouts:self.timeouts.load(Ordering::Relaxed),elapsed_seconds:self.start.elapsed().as_secs_f64(),idle_seconds:idle,stage,message:String::new()}
+        Progress{reused:self.reused.load(Ordering::Relaxed),damaged:self.damaged.load(Ordering::Relaxed),percent:if total==0{0.0}else{(100.0*parts as f64/total as f64).min(99.0)},bytes:self.bytes.load(Ordering::Relaxed),speed:if stage=="下载中"{speed}else{0.0},parts,total_parts:total,retries:self.retries.load(Ordering::Relaxed),timeouts:self.timeouts.load(Ordering::Relaxed),elapsed_seconds:self.start.elapsed().as_secs_f64(),idle_seconds:idle,stage,message:String::new()}
     }
 }
 async fn report(t:Arc<Tracker>,sink:ProgressSink,done:CancellationToken){
     let mut interval=tokio::time::interval(Duration::from_millis(300));let mut prev=0;let mut last=Instant::now();let mut change=Instant::now();let mut smooth=0.0;
     loop {
         tokio::select!{_=done.cancelled()=>break,_=interval.tick()=>{
-            let n=t.bytes.load(Ordering::Relaxed);let elapsed=last.elapsed().as_secs_f64().max(0.01);let delta=n.saturating_sub(prev);let rate=delta as f64/elapsed;
+            let n=t.received.load(Ordering::Relaxed);let elapsed=last.elapsed().as_secs_f64().max(0.01);let delta=n.saturating_sub(prev);let rate=delta as f64/elapsed;
             if delta>0{change=Instant::now();}
             smooth=if smooth==0.0{rate}else{smooth*0.60+rate*0.40};
             if change.elapsed().as_secs()>=5 {smooth=0.0;}
@@ -235,11 +238,12 @@ async fn report(t:Arc<Tracker>,sink:ProgressSink,done:CancellationToken){
         }}
     }
 }
-async fn download_one(http:&Http,resource:&Resource,path:&Path,keys:&HashMap<Url,[u8;16]>,t:&Tracker,cancel:&CancellationToken)->Result<()> {
+async fn download_one(http:&Http,resource:&Resource,path:&Path,keys:&HashMap<Url,[u8;16]>,t:&Tracker,cancel:&CancellationToken)->Result<PathBuf> {
     let res=http.get(&resource.url,resource.range.as_ref(),cancel).await?;
     let limit=if resource.encryption.is_some(){ENCRYPTED_LIMIT}else{RESOURCE_LIMIT};
     if res.content_length().is_some_and(|n|n>limit){bail!("单个分片超出安全大小限制")}
-    let mut file=tokio::fs::File::create(path).await.context("无法创建暂存分片")?;
+    let mut digest=Sha256::new();
+    let mut file=tokio::fs::OpenOptions::new().write(true).create_new(true).open(path).await.context("无法创建暂存分片")?;
     let mut chunks=res.bytes_stream();let mut size=0u64;
     loop {
         let item=tokio::select!{_=cancel.cancelled()=>bail!("已取消"),v=chunks.next()=>v};
@@ -247,7 +251,8 @@ async fn download_one(http:&Http,resource:&Resource,path:&Path,keys:&HashMap<Url
         let c=chunk.map_err(|e|if e.is_timeout(){anyhow!("请求超时")}else{anyhow!("分片读取失败")})?;
         size+=c.len() as u64;if size>limit{bail!("单个分片超出安全大小限制")}
         file.write_all(&c).await?;
-        t.bytes.fetch_add(c.len() as u64,Ordering::Relaxed);
+        if resource.encryption.is_none(){digest.update(&c);}
+        t.received.fetch_add(c.len() as u64,Ordering::Relaxed);
     }
     file.flush().await?;drop(file);
     if size==0 {bail!("分片为空")}
@@ -258,15 +263,23 @@ async fn download_one(http:&Http,resource:&Resource,path:&Path,keys:&HashMap<Url
         let clear=cbc::Decryptor::<Aes128>::new(key.into(),(&enc.iv).into())
             .decrypt_padded_mut::<Pkcs7>(&mut buf).map_err(|_|anyhow!("AES-128 分片解密失败，密钥或分片内容不匹配"))?;
         if clear.is_empty(){bail!("解密后分片为空")}
+        digest.update(&*clear);
+        size=clear.len() as u64;
         tokio::fs::write(path,clear).await?;
     }
-    Ok(())
+    let base=path.with_extension("");
+    let final_path=resume::committed(&base,&resume::hex(digest));
+    // Commit and count without an await between them, including during shutdown.
+    std::fs::rename(path,&final_path)?;
+    t.bytes.fetch_add(size,Ordering::Relaxed);
+    t.parts.fetch_add(1,Ordering::Relaxed);
+    Ok(final_path)
 }
-async fn download_retry(http:&Http,resource:&Resource,path:&Path,keys:&HashMap<Url,[u8;16]>,cfg:&DownloadConfig,t:&Tracker,cancel:&CancellationToken)->Result<()> {
+async fn download_retry(http:&Http,resource:&Resource,path:&Path,keys:&HashMap<Url,[u8;16]>,cfg:&DownloadConfig,t:&Tracker,cancel:&CancellationToken)->Result<PathBuf> {
     for attempt in 0..=cfg.retries.min(10) {
         if cancel.is_cancelled(){bail!("已取消")}
         match download_one(http,resource,path,keys,t,cancel).await {
-            Ok(())=>return Ok(()),
+            Ok(file)=>return Ok(file),
             Err(e)=>{
                 if cancel.is_cancelled(){bail!("已取消")}
                 if e.to_string().contains("超时"){t.timeouts.fetch_add(1,Ordering::Relaxed);}
@@ -279,25 +292,150 @@ async fn download_retry(http:&Http,resource:&Resource,path:&Path,keys:&HashMap<U
     }
     unreachable!()
 }
-fn local_playlist(media:&Media)->String{
+fn local_playlist(media:&Media,names:&[String])->String{
     let target=media.segments.iter().map(|s|s.duration.ceil().max(1.0) as u64).max().unwrap_or(1);
     let mut out=format!("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:{target}\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n");
     let mut prev=None;
     for (i,s) in media.segments.iter().enumerate() {
         if s.discontinuity{out.push_str("#EXT-X-DISCONTINUITY\n");}
         if s.map!=prev{
-            if let Some(m)=s.map{out.push_str(&format!("#EXT-X-MAP:URI=\"map-{m:06}.mp4\"\n"));}
+            if let Some(m)=s.map{out.push_str(&format!("#EXT-X-MAP:URI=\"{}\"\n",names[m]));}
             prev=s.map;
         }
-        let ext=if s.map.is_some(){"m4s"}else{"ts"};
-        out.push_str(&format!("#EXTINF:{:.6},\nseg-{i:06}.{ext}\n",s.duration));
+        out.push_str(&format!("#EXTINF:{:.6},\n{}\n",s.duration,names[media.maps.len()+i]));
     }
     out.push_str("#EXT-X-ENDLIST\n");out
 }
-async fn download_media(http:&Http,media:&Media,dir:&Path,cfg:&DownloadConfig,t:&Tracker,cancel:&CancellationToken)->Result<PathBuf>{
-    tokio::fs::create_dir_all(dir).await?;
+// Length-delimited fields keep signed URLs and keys out of resume.json.
+fn fingerprint(video:&Media,audio:Option<&Media>,stable:bool)->String {
+    // Preserve every other query field verbatim, including its order and encoding.
+    fn identity(url:&Url,stable:bool)->String{
+        if !stable || url.query().is_none(){return url.to_string()}
+        let mut u=url.clone();
+        let query=url.query().unwrap().split('&').filter(|pair|{
+            let Some((key,_))=pair.split_once('=') else{return true};
+            !matches!(key.to_ascii_lowercase().as_str(),"sign"|"signature"|"expires"|"token"|"timestamp"|"auth_key"|"x-amz-signature"|"x-amz-date"|"x-amz-expires")
+        }).collect::<Vec<_>>().join("&");
+        u.set_query((!query.is_empty()).then_some(&query));
+        u.to_string()
+    }
+    fn resource(h:&mut Sha256,r:&Resource,stable:bool) {
+        let url=identity(&r.url,stable);
+        h.update((url.len() as u64).to_le_bytes());
+        h.update(url.as_bytes());
+        h.update(r.range.as_ref().map_or(0,|b|b.start).to_le_bytes());
+        h.update(r.range.as_ref().map_or(0,|b|b.len).to_le_bytes());
+        if let Some(e)=&r.encryption {
+            let key=identity(&e.key_url,stable);
+            h.update((key.len() as u64).to_le_bytes());
+            h.update(key.as_bytes());
+            h.update(e.iv);
+        }else{h.update(0u64.to_le_bytes());}
+    }
+    let mut h=Sha256::new();
+    for m in std::iter::once(video).chain(audio) {
+        h.update(m.sequence.to_le_bytes());
+        h.update((m.maps.len() as u64).to_le_bytes());
+        for map in &m.maps {resource(&mut h,map,stable);}
+        h.update((m.segments.len() as u64).to_le_bytes());
+        for s in &m.segments {
+            resource(&mut h,&s.res,stable);
+            h.update(s.duration.to_le_bytes());
+            h.update(s.map.map_or(u64::MAX,|n|n as u64).to_le_bytes());
+            h.update([s.discontinuity as u8]);
+        }
+    }
+    resume::hex(h)
+}
+
+struct Plan {
+    dir:PathBuf,
+    names:Vec<String>,
+    missing:Vec<(usize,Resource,PathBuf)>,
+}
+fn prepare(media:&Media,dir:PathBuf,t:&Tracker,cancel:&CancellationToken)->Result<Plan>{
+    let cached=resume::index(&dir)?;
+    let mut entries:Vec<(Resource,PathBuf)>=media.maps.iter().enumerate().map(|(i,r)|(r.clone(),dir.join(format!("map-{i:06}.mp4")))).collect();
+    entries.extend(media.segments.iter().enumerate().map(|(i,s)|(s.res.clone(),dir.join(format!("seg-{i:06}.{}",if s.map.is_some(){"m4s"}else{"ts"})))));
+    let mut names=vec![String::new();entries.len()];
+    let mut missing=Vec::new();
+    for (i,(r,p)) in entries.into_iter().enumerate(){
+        if cancel.is_cancelled(){bail!("已取消")}
+        let name=p.file_name().unwrap().to_str().unwrap();
+        if let Some(hash)=cached.get(name){
+            if let Some(size)=resume::verify(&p,hash)?{
+                names[i]=resume::committed(&p,hash).file_name().unwrap().to_string_lossy().into_owned();
+                t.reused.fetch_add(1,Ordering::Relaxed);
+                t.parts.fetch_add(1,Ordering::Relaxed);
+                t.bytes.fetch_add(size,Ordering::Relaxed);
+                continue
+            }
+            t.damaged.fetch_add(1,Ordering::Relaxed);
+        }
+        missing.push((i,r,dir.join(format!("{name}.part"))));
+    }
+    Ok(Plan{dir,names,missing})
+}
+// A 1.1.0 cache only has the strict fingerprint. For that migration and
+// signed URL changes, compare plaintext bytes in an isolated directory.
+async fn probe(http: &Http, media: &Media, plan: &Plan, cancel: &CancellationToken) -> Result<()> {
+    let maps = media.maps.len();
+    let cached: Vec<_> = plan
+        .names
+        .iter()
+        .enumerate()
+        .skip(maps)
+        .filter_map(|(i, name)| (!name.is_empty()).then_some(i))
+        .collect();
+    let mut samples: Vec<_> = (0..maps).filter(|&i| !plan.names[i].is_empty()).collect();
+    if !cached.is_empty() {
+        for step in 0..=4 {
+            let i = cached[step * (cached.len() - 1) / 4];
+            if samples.last() != Some(&i) {
+                samples.push(i);
+            }
+        }
+    }
+    if samples.is_empty() {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let counter = Tracker::new();
+    let mut keys = HashMap::new();
+    for i in samples {
+        let r = if i < maps {
+            &media.maps[i]
+        } else {
+            &media.segments[i - maps].res
+        };
+        if let Some(enc) = &r.encryption {
+            if !keys.contains_key(&enc.key_url) {
+                let (_, key) = http.small(&enc.key_url, 16, cancel).await?;
+                let key: [u8; 16] = key
+                    .try_into()
+                    .map_err(|_| anyhow!("校验密钥长度异常，已保留缓存"))?;
+                keys.insert(enc.key_url.clone(), key);
+            }
+        }
+        let expected = &plan.names[i];
+        let (stem, ext) = expected.rsplit_once('.').unwrap();
+        let base = stem.rsplit_once('-').unwrap().0;
+        let path = dir.path().join(format!("{base}.{ext}.part"));
+        let got = download_one(http, r, &path, &keys, &counter, cancel)
+            .await
+            .map_err(|e| anyhow!("无法核验分片，已保留缓存：{e}"))?;
+        if got.file_name().and_then(|s| s.to_str()) != Some(expected) {
+            bail!("媒体清单已变化，分片内容不匹配。已保留缓存，请核对来源")
+        }
+        tokio::fs::remove_file(got).await?;
+    }
+    Ok(())
+}
+
+async fn download_media(http:&Http,media:&Media,plan:Plan,cfg:&DownloadConfig,t:&Tracker,cancel:&CancellationToken)->Result<PathBuf>{
+    let Plan{dir,mut names,missing}=plan;
     let mut keys=HashMap::new();
-    for r in media.maps.iter().chain(media.segments.iter().map(|s|&s.res)){
+    for (_,r,_) in &missing {
         if let Some(enc)=&r.encryption {
             if !keys.contains_key(&enc.key_url) {
                 let (_,key)=http.small(&enc.key_url,16,cancel).await?;
@@ -306,20 +444,16 @@ async fn download_media(http:&Http,media:&Media,dir:&Path,cfg:&DownloadConfig,t:
             }
         }
     }
-    let mut entries:Vec<(Resource,PathBuf)>=media.maps.iter().enumerate().map(|(i,r)|(r.clone(),dir.join(format!("map-{i:06}.mp4")))).collect();
-    entries.extend(media.segments.iter().enumerate().map(|(i,s)|(s.res.clone(),dir.join(format!("seg-{i:06}.{}",if s.map.is_some(){"m4s"}else{"ts"})))));
     // Limit concurrency also for memory-bound AES decryption.
     let budget=(cfg.threads/cfg.max_concurrent.max(1)).clamp(1,32);
     let limit=if keys.is_empty(){budget}else{budget.min(8)};
     let keys=&keys;
-    stream::iter(entries).map(|(r,p)|async move{
-        download_retry(http,&r,&p,keys,cfg,t,cancel).await?;
-        t.parts.fetch_add(1,Ordering::Relaxed);
-        Ok::<(),anyhow::Error>(())
+    let finished=stream::iter(missing).map(|(i,r,p)|async move{
+        let file=download_retry(http,&r,&p,keys,cfg,t,cancel).await?;
+        Ok::<_,anyhow::Error>((i,file))
     }).buffer_unordered(limit).try_collect::<Vec<_>>().await?;
-    let list=dir.join("local.m3u8");
-    tokio::fs::write(&list,local_playlist(media)).await?;
-    Ok(list)
+    for (i,file) in finished {names[i]=file.file_name().unwrap().to_string_lossy().into_owned();}
+    resume::write_list(&dir,&local_playlist(media,&names))
 }
 
 #[async_trait]
@@ -338,21 +472,41 @@ impl DownloadEngine for NativeEngine {
         tokio::fs::create_dir_all(dest).await.context("保存目录不可写")?;
         let output=dest.join(format!("{}.mp4",ticket.file_name));
         if output.exists()&&!ticket.replace {bail!("同名文件已存在，请重新提交并确认替换")}
-        let staging=Builder::new().prefix(".rustream-").tempdir_in(dest).context("无法创建独立暂存目录")?;
         let http=Http::new(origin.clone(),cfg)?;
         let t=Arc::new(Tracker::new());let done=CancellationToken::new();
         let reporter=tokio::spawn(report(t.clone(),sink.clone(),done.clone()));
-        let mut keep_staging=false;
         let result=async{
-            let (video,audio)=http.resolve_media(&origin,&cancel).await?;
-            t.total.store(video.segments.len()+video.maps.len()+audio.as_ref().map(|a|a.segments.len()+a.maps.len()).unwrap_or(0),Ordering::Relaxed);
+            let (video,audio)=http.resolve_media(&origin,&cancel).await.map_err(|e|anyhow!("{e}，请检查清单地址是否有效"))?;
+            let total=video.segments.len()+video.maps.len()+audio.as_ref().map(|a|a.segments.len()+a.maps.len()).unwrap_or(0);
+            t.total.store(total,Ordering::Relaxed);
+            t.stage("校验缓存");
+            let tracker=t.clone();
+            let token=cancel.clone();
+            let job=ticket.clone();
+            let (session,video,audio,vplan,aplan)=tokio::task::spawn_blocking(move || -> Result<_>{
+                let session=resume::open(&job,fingerprint(&video,audio.as_ref(),false),fingerprint(&video,audio.as_ref(),true),total)?;
+                let staging=&session.path;
+                let v=prepare(&video,staging.join("video"),&tracker,&token)?;
+                let a=audio.as_ref().map(|m|prepare(m,staging.join("audio"),&tracker,&token)).transpose()?;
+                Ok((session,video,audio,v,a))
+            }).await??;
+            if session.needs_probe(){
+                t.stage("核验分片内容");
+                probe(&http,&video,&vplan,&cancel).await?;
+                if let (Some(a),Some(plan))=(&audio,&aplan){
+                    probe(&http,a,plan,&cancel).await?;
+                }
+                if cancel.is_cancelled(){bail!("已取消")}
+            }
+            let staging=session.confirm()?;
             t.stage("下载中");
-            let video=download_media(&http,&video,&staging.path().join("video"),cfg,&t,&cancel).await?;
-            let audio=if let Some(a)=audio{Some(download_media(&http,&a,&staging.path().join("audio"),cfg,&t,&cancel).await?)}else{None};
+            (sink)(t.update(0.0,0));
+            let video=download_media(&http,&video,vplan,cfg,&t,&cancel).await?;
+            let audio=if let Some((a,plan))=audio.zip(aplan){Some(download_media(&http,&a,plan,cfg,&t,&cancel).await?)}else{None};
             if cancel.is_cancelled(){bail!("已取消")}
             t.stage("合并中");(sink)(t.update(0.0,0));
             // NamedTempFile is on the same filesystem as the destination. Nothing replaces the old file until success.
-            let part=NamedTempFile::with_suffix_in(".mp4",staging.path())?;
+            let part=NamedTempFile::with_suffix_in(".mp4",staging.as_path())?;
             self.muxer.mux(&MuxInput{video,audio},part.path(),&cfg.ffmpeg_path,&cancel).await?;
             if cancel.is_cancelled(){bail!("已取消")}
             if part.as_file().metadata()?.len()==0 {bail!("生成文件为空")}
@@ -360,15 +514,14 @@ impl DownloadEngine for NativeEngine {
             let commit=if !ticket.replace {part.persist_noclobber(&output)} else {part.persist(&output)};
             if let Err(e)=commit {
                 // Preserve the newly muxed file for recovery if publication fails; never delete the pre-existing output.
-                if e.file.keep().is_ok(){keep_staging=true;}
-                bail!("无法发布目标文件，原文件保留{}",if keep_staging {format!("；已保留暂存目录 {}",staging.path().display())}else{String::new()});
+                let keep_staging=e.file.keep().is_ok();
+                bail!("无法发布目标文件，原文件保留{}",if keep_staging {format!("；已保留暂存目录 {}",staging.as_path().display())}else{String::new()});
             }
             Ok(output)
         }.await;
         done.cancel();let _=reporter.await;
-        if keep_staging {let _=staging.keep();}
         let mut p=t.update(0.0,0);
-        if result.is_ok(){p.percent=100.0;p.stage="已完成".into();}
+        if result.is_ok(){if resume::clear(ticket).is_err(){p.message="已完成，缓存清理失败".into();}p.percent=100.0;p.stage="已完成".into();}
         (sink)(p);
         result
     }

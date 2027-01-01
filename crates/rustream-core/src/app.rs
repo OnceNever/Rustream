@@ -1,4 +1,4 @@
-use crate::{hls::{DownloadEngine,NativeEngine,ProgressSink},model::*,mux::FfmpegMuxer,parser,store::{self,Store}};
+use crate::{resume,hls::{DownloadEngine,NativeEngine,ProgressSink},model::*,mux::FfmpegMuxer,parser,store::{self,Store}};
 use anyhow::{anyhow,bail,Result};
 use serde::{Serialize,Deserialize};
 use std::{collections::{HashMap,HashSet},path::{Path,PathBuf},sync::{Arc,Mutex},time::Duration};
@@ -24,17 +24,17 @@ impl App {
         let mut config:Config=store.read("config.json")?;config.downloader.max_concurrent=config.downloader.max_concurrent.clamp(1,5);
         config.downloader.threads=config.downloader.threads.clamp(1,128);
         let queue:SavedQueue=store.read("queue.json")?;
-        let mut jobs=queue.jobs.into_iter().filter(|j|j.state.pending()).collect::<Vec<_>>();
+        let mut jobs=queue.jobs.into_iter().filter(|j|j.state.pending() || j.state==Phase::Failed).collect::<Vec<_>>();
         for j in &mut jobs {
             if j.state==Phase::Active {j.state=Phase::Waiting;}
-            j.ticket.replace=false;j.error=String::new();j.progress=Progress::default();j.stopping=false;
+            j.ticket.replace=false;j.progress.speed=0.0;j.stopping=false;
         }
         let mut history:Vec<HistoryEntry>=store.read("history.json")?;history.truncate(200);
         // Older versions saved paused=true on every exit, even with an empty queue.
         // Only an explicit user pause should survive independently of pending work.
         let pause = if queue.user_paused {
             Some(PauseReason::Manual)
-        } else if !jobs.is_empty() {
+        } else if jobs.iter().any(|j|j.state.pending()) {
             Some(PauseReason::Recovery)
         } else {
             None
@@ -46,9 +46,9 @@ impl App {
         Snapshot{config:i.config.clone(),jobs:i.jobs.clone(),history:i.history.clone(),paused:i.pause.is_some(),data_dir:self.store.dir.to_string_lossy().into_owned(),warning:i.warning.clone()}
     }
     fn persist(&self,i:&mut Inner) {
-        let q=SavedQueue {jobs:i.jobs.iter().filter(|j|j.state.pending()).map(|j|{
+        let q=SavedQueue {jobs:i.jobs.iter().filter(|j|j.state.pending() || j.state==Phase::Failed).map(|j|{
             let mut x=j.clone();if x.state==Phase::Active{x.state=Phase::Waiting;}
-            x.ticket.replace=false;x.progress=Progress::default();x.stopping=false;x.error.clear();x
+            x.ticket.replace=false;x.progress.speed=0.0;x.stopping=false;x
         }).collect(),user_paused:i.pause == Some(PauseReason::Manual)};
         if self.store.write("queue.json",&q).is_err(){i.warning="未完成任务保存失败，退出前请检查数据目录".into();}
     }
@@ -57,7 +57,7 @@ impl App {
         i.history.insert(0,HistoryEntry{ticket:j.ticket.clone(),time:now(),status:j.state.clone(),output_file:j.output_file.clone(),error:j.error.clone()});
         i.history.truncate(200);
         if self.store.write("history.json",&i.history).is_err(){i.warning="历史保存失败，请检查数据目录".into()}
-        self.store.log(&format!("任务 {} {:?} 分片 {}/{} 字节 {} 重试 {} 超时 {}",j.ticket.id,j.state,j.progress.parts,j.progress.total_parts,j.progress.bytes,j.progress.retries,j.progress.timeouts));
+        self.store.log(&format!("任务 {} {:?} 分片 {}/{} 复用 {} 字节 {} 重试 {} 超时 {}",j.ticket.id,j.state,j.progress.parts,j.progress.total_parts,j.progress.reused,j.progress.bytes,j.progress.retries,j.progress.timeouts));
     }
     pub fn save_config(self:&Arc<Self>,mut cfg:Config)->Result<()>{
         let mut i=self.inner.lock().unwrap();
@@ -132,6 +132,8 @@ impl App {
             i.jobs[ix].stopping=true;
             if let Some(t)=i.tokens.get(id){t.cancel();}
         }else{
+            resume::clear(&i.jobs[ix].ticket)?;
+            i.jobs[ix].progress=Progress::default();
             i.jobs[ix].state=Phase::Cancelled;
             if i.pause == Some(PauseReason::Recovery) && !i.jobs.iter().any(|j| j.state.pending()) {
                 i.pause = None;
@@ -145,7 +147,7 @@ impl App {
         if !matches!(i.jobs[ix].state,Phase::Failed|Phase::Cancelled){bail!("只可重试失败或取消的任务")}
         let key=store::destination_key(&i.jobs[ix].ticket.save_dir,&i.jobs[ix].ticket.file_name)?;
         if i.jobs.iter().any(|j|j.state.pending()&&store::destination_key(&j.ticket.save_dir,&j.ticket.file_name).ok().as_ref()==Some(&key)){bail!("队列中已有同名任务")}
-        let mut j=i.jobs.remove(ix);j.state=Phase::Waiting;j.error.clear();j.output_file.clear();j.stopping=false;j.ticket.replace=false;j.progress=Progress::default();
+        let mut j=i.jobs.remove(ix);j.state=Phase::Waiting;j.error.clear();j.output_file.clear();j.stopping=false;j.ticket.replace=false;
         i.jobs.push(j);self.persist(&mut i);drop(i);self.pump();Ok(())
     }
     pub fn retry_failed(self:&Arc<Self>)->Result<()> {
@@ -156,7 +158,8 @@ impl App {
     pub fn remove(&self,id:&str)->Result<()>{
         let mut i=self.inner.lock().unwrap();let ix=Self::index(&i,id)?;
         if i.jobs[ix].state.pending(){bail!("请先取消任务")}
-        i.jobs.remove(ix);Ok(())
+        if i.jobs[ix].state==Phase::Failed {resume::clear(&i.jobs[ix].ticket)?;}
+        i.jobs.remove(ix);self.persist(&mut i);Ok(())
     }
     pub fn clear_done(&self){self.inner.lock().unwrap().jobs.retain(|j|j.state!=Phase::Done);}
     pub fn remove_history(&self,index:usize)->Result<()> {
@@ -194,13 +197,17 @@ impl App {
         while i.tokens.len()<i.config.downloader.max_concurrent {
             let Some(ix)=i.jobs.iter().position(|j|j.state==Phase::Waiting)else{break};
             let cfg=i.config.downloader.clone();let job=&mut i.jobs[ix];
-            job.state=Phase::Active;job.progress=Progress{stage:"准备中".into(),..Progress::default()};
+            job.state=Phase::Active;job.progress.stage="准备中".into();
             let ticket=job.ticket.clone();let id=ticket.id.clone();let token=CancellationToken::new();
             i.tokens.insert(id.clone(),token.clone());self.store.log(&format!("启动任务 {id}"));
             let this=Arc::clone(self);
             tokio::spawn(async move{
                 let tracker=Arc::clone(&this);let tracker_id=id.clone();
-                let sink:ProgressSink=Arc::new(move|p|{let mut i=tracker.inner.lock().unwrap();if let Some(j)=i.jobs.iter_mut().find(|j|j.ticket.id==tracker_id&&j.state==Phase::Active){j.progress=p;}});
+                let sink:ProgressSink=Arc::new(move|p|{let mut i=tracker.inner.lock().unwrap();if let Some(j)=i.jobs.iter_mut().find(|j|j.ticket.id==tracker_id&&j.state==Phase::Active){
+                    if matches!(p.stage.as_str(),"读取清单"|"校验缓存") && j.progress.parts>0 {
+                        j.progress.stage=p.stage;
+                    }else{j.progress=p;}
+                }});
                 let result=this.engine.download(&ticket,&cfg,token.clone(),sink).await;
                 this.finish(&id,result,token.is_cancelled());
             });
@@ -212,12 +219,16 @@ impl App {
         i.tokens.remove(id);
         let closing=i.closing;let mut open_folder=None;
         if let Ok(ix)=Self::index(&i,id) {
-            let j=&mut i.jobs[ix];j.stopping=false;j.progress.speed=0.0;
+            let j=&mut i.jobs[ix];let requested=j.stopping;j.stopping=false;j.progress.speed=0.0;
             match result {
                 Ok(p)=>{j.state=Phase::Done;j.progress.percent=100.0;j.progress.stage="已完成".into();j.output_file=p.to_string_lossy().into_owned();}
                 Err(e)=>{
-                    if closing {j.state=Phase::Waiting;j.ticket.replace=false;j.error.clear();j.progress=Progress::default();}
-                    else if cancelled {j.state=Phase::Cancelled;j.error.clear();}
+                    if requested || (cancelled && !closing) {
+                        if resume::clear(&j.ticket).is_ok(){
+                            j.state=Phase::Cancelled;j.error.clear();j.progress=Progress::default();
+                        }else{j.state=Phase::Failed;j.error="缓存清理失败，请检查保存目录".into();}
+                    }
+                    else if closing {j.state=Phase::Waiting;j.ticket.replace=false;j.error.clear();}
                     else {j.state=Phase::Failed;j.error=store::mask(&e.to_string());}
                 }
             }

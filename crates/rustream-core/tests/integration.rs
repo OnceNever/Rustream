@@ -7,21 +7,26 @@ use tokio_util::sync::CancellationToken;
 use aes::Aes128;
 use cbc::cipher::{KeyIvInit,BlockEncryptMut,block_padding::Pkcs7};
 
-struct Server{url:String,task:tokio::task::JoinHandle<()>,requests:Arc<AtomicUsize>}
+type Hits=Arc<std::sync::Mutex<Vec<(String,Option<(usize,usize)>)>>>;
+struct Server{hits:Hits,hold:Arc<AtomicUsize>,url:String,task:tokio::task::JoinHandle<()>,requests:Arc<AtomicUsize>}
 impl Drop for Server{fn drop(&mut self){self.task.abort();}}
 async fn serve(files:Arc<HashMap<String,Vec<u8>>>)->Server{
     let listener=TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url=format!("http://{}",listener.local_addr().unwrap());
     let requests=Arc::new(AtomicUsize::new(0));let reqs=requests.clone();
+    let hits=Hits::default();
+    let seen=hits.clone();
+    let hold=Arc::new(AtomicUsize::new(usize::MAX));
+    let gate=hold.clone();
     let task=tokio::spawn(async move{
         while let Ok((socket,_))=listener.accept().await{
-            let files=files.clone();let reqs=reqs.clone();
-            tokio::spawn(async move{let _=respond(socket,&files,&reqs).await;});
+            let hits=seen.clone();let gate=gate.clone();let files=files.clone();let reqs=reqs.clone();
+            tokio::spawn(async move{let _=respond(socket,&files,&reqs,hits,gate).await;});
         }
     });
-    Server{url,task,requests}
+    Server{url,task,requests,hits,hold}
 }
-async fn respond(mut sock:TcpStream,files:&HashMap<String,Vec<u8>>,requests:&AtomicUsize)->Result<()>{
+async fn respond(mut sock:TcpStream,files:&HashMap<String,Vec<u8>>,requests:&AtomicUsize,hits:Hits,gate:Arc<AtomicUsize>)->Result<()>{
     let mut buf=Vec::new();let mut tmp=[0;2048];let end;
     loop {let n=sock.read(&mut tmp).await?;if n==0{ return Ok(()) }buf.extend_from_slice(&tmp[..n]);if let Some(i)=buf.windows(4).position(|w|w==b"\r\n\r\n"){end=i+4;break}if buf.len()>65536{return Ok(())}}
     let header=String::from_utf8_lossy(&buf[..end]).into_owned();
@@ -36,6 +41,10 @@ async fn respond(mut sock:TcpStream,files:&HashMap<String,Vec<u8>>,requests:&Ato
         let body=br#"{"code":200,"data":[{"name":"local","url":"http://127.0.0.1/sample.m3u8","duration":125}]}"#;
         sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await?;
         sock.write_all(body).await?;return Ok(())
+    }
+    if !path.ends_with(".m3u8") && !path.ends_with(".bin") {
+        let n={let mut seen=hits.lock().unwrap();seen.push((path.to_owned(),range));seen.len()};
+        if n>gate.load(Ordering::SeqCst){tokio::time::sleep(Duration::from_secs(30)).await;}
     }
     let mut file=path;
     if path=="slow.m3u8"{tokio::time::sleep(Duration::from_secs(1)).await;file="sample.m3u8";}
@@ -203,4 +212,490 @@ async fn recovery_pause_ends_when_last_restored_job_is_cancelled() {
     assert_eq!(restored.jobs[0].state, Phase::Waiting);
     app.cancel(&restored.jobs[0].ticket.id).unwrap();
     assert!(!app.snapshot().paused);
+}
+
+// Run inside a fresh process to ensure no in-memory state can carry progress.
+#[tokio::test]
+async fn resume_worker() {
+    let Some(root) = std::env::var_os("RUSTREAM_TEST_ROOT") else {
+        return;
+    };
+    let dir = Path::new(&root);
+    let data = dir.join("data");
+    let mode = std::env::var("RUSTREAM_TEST_MODE").unwrap();
+    if mode == "start" || mode == "crash" {
+        let cfg = Config {
+            downloader: DownloadConfig {
+                threads: 1,
+                retries: 0,
+                ffmpeg_path: ffmpeg(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        Store::new(data.clone())
+            .unwrap()
+            .write("config.json", &cfg)
+            .unwrap();
+        let app = App::new(data).unwrap();
+        app.submit(vec![ticket(
+            dir,
+            "result",
+            std::env::var("RUSTREAM_TEST_URL").unwrap(),
+            false,
+        )])
+        .unwrap();
+        wait_for(|| app.snapshot().jobs[0].progress.parts == 2).await;
+        if mode == "crash" {
+            std::process::exit(0)
+        }
+        app.shutdown().await;
+    } else {
+        let app = App::new(data).unwrap();
+        let s = app.snapshot();
+        assert!(s.paused);
+        if mode != "after_crash" {
+            assert_eq!(s.jobs[0].progress.parts, 2);
+        }
+        app.set_paused(false);
+        wait_for(|| !app.snapshot().jobs[0].state.pending()).await;
+        let job = &app.snapshot().jobs[0];
+        assert_eq!(job.state, Phase::Done, "{}", job.error);
+        assert_eq!(job.progress.reused, if mode == "repair" { 1 } else { 2 });
+        assert_eq!(job.progress.damaged, usize::from(mode == "repair"));
+        app.shutdown().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "Requires FFmpeg"]
+async fn separate_process_resume_verifies_http_requests() {
+    let fixtures = tempfile::tempdir().unwrap();
+    fixture(fixtures.path(), "sample", "mpegts").unwrap();
+    fixture(fixtures.path(), "fragment", "fmp4").unwrap();
+    let mut map = files(fixtures.path());
+    make_encrypted_and_ranged(&mut map);
+    let server = serve(Arc::new(map)).await;
+    for (name, mode) in [
+        ("sample", "resume"),
+        ("fragment", "resume"),
+        ("encrypted", "resume"),
+        ("range", "resume"),
+        ("sample", "repair"),
+        ("sample", "after_crash"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker = |stage: &str| {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "resume_worker", "--nocapture"])
+                .env("RUSTREAM_TEST_ROOT", tmp.path())
+                .env("RUSTREAM_TEST_MODE", stage)
+                .env("RUSTREAM_TEST_URL", format!("{}/{name}.m3u8", server.url))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{} {}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        server.hits.lock().unwrap().clear();
+        server.hold.store(2, Ordering::SeqCst);
+        worker(if mode == "after_crash" {
+            "crash"
+        } else {
+            "start"
+        });
+        let first = std::mem::take(&mut *server.hits.lock().unwrap());
+        assert_eq!(first.len(), 3);
+        if mode == "repair" {
+            let cache = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with(".rustream-"))
+                .unwrap()
+                .path()
+                .join("video");
+            let file = std::fs::read_dir(&cache)
+                .unwrap()
+                .flatten()
+                .find(|e| e.file_name().to_string_lossy().starts_with("seg-000000-"))
+                .unwrap()
+                .path();
+            let mut content = std::fs::read(&file).unwrap();
+            content[0] ^= 1;
+            std::fs::write(file, content).unwrap();
+            std::fs::write(cache.join("seg-000002.ts.part"), b"incomplete").unwrap();
+        }
+        server.hold.store(usize::MAX, Ordering::SeqCst);
+        worker(mode);
+        let second = server.hits.lock().unwrap().clone();
+        println!(
+            "{name}/{mode} committed {:?}, after restart {:?}",
+            &first[..2],
+            second
+        );
+        assert_eq!(
+            second.len(),
+            if name == "fragment" || mode == "repair" {
+                2
+            } else {
+                1
+            }
+        );
+        assert!(!second.contains(&first[1]));
+        assert_eq!(second.contains(&first[0]), mode == "repair");
+        assert!(second.contains(&first[2]));
+        assert!(!std::fs::read_dir(tmp.path())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(".rustream-")));
+        let output = std::process::Command::new(ffmpeg())
+            .args(["-v", "error", "-xerror", "-i"])
+            .arg(tmp.path().join("result.mp4"))
+            .args(["-f", "null", "-"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "Requires FFmpeg"]
+async fn failed_mux_survives_restart_and_reuses_every_part() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path(), "sample", "mpegts").unwrap();
+    let server = serve(Arc::new(files(tmp.path()))).await;
+    let data = tmp.path().join("data");
+    let app = App::new(data.clone()).unwrap();
+    let mut cfg = app.snapshot().config;
+    cfg.downloader.ffmpeg_path = "missing-rustream-test-ffmpeg.exe".into();
+    cfg.downloader.save_dir = tmp.path().to_string_lossy().into_owned();
+    app.save_config(cfg.clone()).unwrap();
+    app.submit(vec![ticket(
+        tmp.path(),
+        "result",
+        format!("{}/sample.m3u8", server.url),
+        false,
+    )])
+    .unwrap();
+    wait_for(|| app.snapshot().jobs[0].state == Phase::Failed).await;
+    app.shutdown().await;
+    drop(app);
+    let app = App::new(data).unwrap();
+    cfg.downloader.ffmpeg_path = ffmpeg();
+    app.save_config(cfg).unwrap();
+    server.hits.lock().unwrap().clear();
+    app.retry_failed().unwrap();
+    wait_for(|| !app.snapshot().jobs[0].state.pending()).await;
+    let j = &app.snapshot().jobs[0];
+    assert_eq!(j.state, Phase::Done, "{}", j.error);
+    assert_eq!(j.progress.reused, 3);
+    assert!(server.hits.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn multiple_restarts_and_manifest_change_preserve_cache() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let mut media = HashMap::new();
+    let mut list = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+    for i in 0..100 {
+        let path = format!("p{i}.ts");
+        list += &format!("#EXTINF:1,\n{path}\n");
+        media.insert(path, vec![i; 32]);
+    }
+    list += "#EXT-X-ENDLIST\n";
+    media.insert(
+        "changed.m3u8".into(),
+        list.replace("p0.ts", "p1.ts").into_bytes(),
+    );
+    media.insert("sample.m3u8".into(), list.into_bytes());
+    let server = serve(Arc::new(media)).await;
+    let cfg = Config {
+        downloader: DownloadConfig {
+            threads: 8,
+            retries: 0,
+            ffmpeg_path: "missing-rustream-test.exe".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let store = Store::new(data.clone()).unwrap();
+    store.write("config.json", &cfg).unwrap();
+    let mut committed = Vec::<usize>::new();
+    for goal in [40, 70, 90, 100] {
+        let completed = committed.len();
+        server.hits.lock().unwrap().clear();
+        server.hold.store(goal - completed, Ordering::SeqCst);
+        let app = App::new(data.clone()).unwrap();
+        if completed == 0 {
+            app.submit(vec![ticket(
+                tmp.path(),
+                "progress",
+                format!("{}/sample.m3u8", server.url),
+                false,
+            )])
+            .unwrap();
+        } else {
+            assert_eq!(app.snapshot().jobs[0].progress.parts, completed);
+            app.set_paused(false);
+        }
+        wait_for(|| app.snapshot().jobs[0].progress.parts == goal).await;
+        if goal == 100 {
+            wait_for(|| app.snapshot().jobs[0].state == Phase::Failed).await;
+        }
+        app.shutdown().await;
+        let s = app.snapshot();
+        assert_eq!(s.jobs[0].progress.reused, completed);
+        let hits = server.hits.lock().unwrap();
+        for n in &committed {
+            assert!(!hits.contains(&(format!("p{n}.ts"), None)));
+        }
+        println!("100 parts: {completed} reused, {goal} complete, 0 repeated");
+        let dir = tmp
+            .path()
+            .join(format!(".rustream-{}/video", s.jobs[0].ticket.id));
+        committed = std::fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                if !name.ends_with(".ts") {
+                    return None;
+                }
+                name.strip_prefix("seg-")?.split('-').next()?.parse().ok()
+            })
+            .collect();
+        assert_eq!(committed.len(), goal);
+    }
+    let mut queue: serde_json::Value = store.read("queue.json").unwrap();
+    queue["jobs"][0]["ticket"]["mediaUrl"] = format!("{}/changed.m3u8", server.url).into();
+    store.write("queue.json", &queue).unwrap();
+    let app = App::new(data).unwrap();
+    server.hits.lock().unwrap().clear();
+    app.retry_failed().unwrap();
+    wait_for(|| app.snapshot().jobs[0].state == Phase::Failed).await;
+    let j = &app.snapshot().jobs[0];
+    assert!(j.error.contains("清单已变化"), "{}", j.error);
+    assert!(server.hits.lock().unwrap().is_empty());
+    let dir = tmp.path().join(format!(".rustream-{}", j.ticket.id));
+    assert!(dir.exists());
+    app.remove(&j.ticket.id).unwrap();
+    assert!(!dir.exists());
+}
+
+#[tokio::test]
+async fn parallel_shutdown_then_cancel_cleans_only_selected_job() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let server = serve(Arc::new(HashMap::from([
+        (
+            "sample.m3u8".into(),
+            b"#EXTM3U\n#EXTINF:1,\nx.ts\n#EXTINF:1,\ny.ts\n#EXT-X-ENDLIST\n".to_vec(),
+        ),
+        ("x.ts".into(), vec![1; 64]),
+        ("y.ts".into(), vec![2; 64]),
+    ])))
+    .await;
+    let cfg = Config {
+        downloader: DownloadConfig {
+            threads: 2,
+            max_concurrent: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    Store::new(data.clone())
+        .unwrap()
+        .write("config.json", &cfg)
+        .unwrap();
+    let app = App::new(data.clone()).unwrap();
+    server.hold.store(2, Ordering::SeqCst);
+    app.submit(
+        ["one", "two"]
+            .iter()
+            .map(|n| ticket(tmp.path(), n, format!("{}/sample.m3u8", server.url), false))
+            .collect(),
+    )
+    .unwrap();
+    wait_for(|| app.snapshot().jobs.iter().all(|j| j.progress.parts == 1)).await;
+    app.shutdown().await;
+    let app = App::new(data).unwrap();
+    let s = app.snapshot();
+    let cache = |i: usize| {
+        tmp.path()
+            .join(format!(".rustream-{}", s.jobs[i].ticket.id))
+    };
+    app.cancel(&s.jobs[0].ticket.id).unwrap();
+    assert!(!cache(0).exists() && cache(1).exists());
+    app.cancel(&s.jobs[1].ticket.id).unwrap();
+    assert!(!cache(1).exists());
+}
+
+#[tokio::test]
+#[ignore = "Requires FFmpeg"]
+async fn independent_audio_resumes_after_complete_video() {
+    let tmp = tempfile::tempdir().unwrap();
+    fixture(tmp.path(), "sample", "mpegts").unwrap();
+    let audio = std::process::Command::new(ffmpeg())
+        .current_dir(tmp.path())
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=r=48000:cl=stereo",
+            "-t",
+            "3",
+            "-c:a",
+            "aac",
+            "-f",
+            "hls",
+            "-hls_time",
+            "1",
+            "audio.m3u8",
+        ])
+        .output()
+        .unwrap();
+    assert!(audio.status.success());
+    let mut map = files(tmp.path());
+    map.insert("master.m3u8".into(),b"#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"audio\",NAME=\"main\",DEFAULT=YES,URI=\"audio.m3u8\"\n#EXT-X-STREAM-INF:BANDWIDTH=1000,AUDIO=\"audio\"\nsample.m3u8\n".to_vec());
+    let server = serve(Arc::new(map)).await;
+    let data = tmp.path().join("data");
+    let cfg = Config {
+        downloader: DownloadConfig {
+            threads: 1,
+            ffmpeg_path: ffmpeg(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    Store::new(data.clone())
+        .unwrap()
+        .write("config.json", &cfg)
+        .unwrap();
+    server.hold.store(4, Ordering::SeqCst);
+    let app = App::new(data.clone()).unwrap();
+    app.submit(vec![ticket(
+        tmp.path(),
+        "joined",
+        format!("{}/master.m3u8", server.url),
+        false,
+    )])
+    .unwrap();
+    wait_for(|| app.snapshot().jobs[0].progress.parts == 4).await;
+    app.shutdown().await;
+    server.hits.lock().unwrap().clear();
+    server.hold.store(usize::MAX, Ordering::SeqCst);
+    let app = App::new(data).unwrap();
+    app.set_paused(false);
+    wait_for(|| !app.snapshot().jobs[0].state.pending()).await;
+    let j = &app.snapshot().jobs[0];
+    assert_eq!(j.state, Phase::Done, "{}", j.error);
+    assert_eq!(j.progress.reused, 4);
+    assert!(server
+        .hits
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(n, _)| n.starts_with("audio") && n != "audio0.ts"));
+    let output = std::process::Command::new(ffmpeg())
+        .args(["-v", "error", "-xerror", "-i"])
+        .arg(&j.output_file)
+        .args(["-map", "0:v", "-map", "0:a", "-f", "null", "-"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+#[tokio::test]
+async fn signed_playlist_checks_legacy_and_rejects_wrong_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut files = HashMap::new();
+    for i in 0..9 {
+        files.insert(format!("{i}.ts"), vec![i; 16]);
+    }
+    for (sign, id) in [("a", 1), ("b", 1), ("c", 1), ("d", 2)] {
+        let mut list = String::from("#EXTM3U\n#EXT-X-TARGETDURATION:1\n");
+        for i in 0..9 {
+            list += &format!("#EXTINF:1,\n{i}.ts?id={id}&sign={sign}\n");
+        }
+        list += "#EXT-X-ENDLIST\n";
+        files.insert(format!("{sign}.m3u8"), list.into_bytes());
+    }
+    let server = serve(Arc::new(files)).await;
+    let mut job = ticket(
+        tmp.path(),
+        "signed",
+        format!("{}/a.m3u8", server.url),
+        false,
+    );
+    let cfg = DownloadConfig {
+        threads: 1,
+        ffmpeg_path: "missing-test-ffmpeg.exe".into(),
+        retries: 0,
+        ..Default::default()
+    };
+    let engine = NativeEngine::new(Arc::new(FfmpegMuxer));
+    let sink: ProgressSink = Arc::new(|_| {});
+    let dir = tmp.path().join(format!(".rustream-{}", job.id));
+    let path = dir.join("resume.json");
+    let run = |j: Ticket| {
+        let engine = &engine;
+        let cfg = &cfg;
+        let sink = sink.clone();
+        async move {
+            engine
+                .download(&j, cfg, CancellationToken::new(), sink)
+                .await
+                .unwrap_err()
+                .to_string()
+        }
+    };
+    assert!(run(job.clone()).await.contains("FFmpeg"));
+    let mut old: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("layout");
+    std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+    for sign in ["b", "c"] {
+        server.hits.lock().unwrap().clear();
+        job.media_url = format!("{}/{sign}.m3u8", server.url);
+        assert!(run(job.clone()).await.contains("FFmpeg"));
+        assert_eq!(server.hits.lock().unwrap().len(), 5);
+    }
+    let header = std::fs::read(&path).unwrap();
+    server.hits.lock().unwrap().clear();
+    job.media_url = format!("{}/d.m3u8", server.url);
+    assert!(run(job.clone()).await.contains("清单已变化"));
+    assert!(server.hits.lock().unwrap().is_empty());
+    let first = std::fs::read_dir(dir.join("video"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("seg-000000-"))
+        .unwrap();
+    let other = first
+        .file_name()
+        .to_string_lossy()
+        .replace("000000-", "000004-");
+    let replacement = dir.join("video").join(other);
+    let middle = std::fs::read_dir(dir.join("video"))
+        .unwrap()
+        .flatten()
+        .find(|e| e.file_name().to_string_lossy().starts_with("seg-000004-"))
+        .unwrap();
+    std::fs::remove_file(middle.path()).unwrap();
+    std::fs::copy(first.path(), replacement).unwrap();
+    job.media_url = format!("{}/a.m3u8", server.url);
+    assert!(run(job).await.contains("分片内容不匹配"));
+    assert_eq!(header, std::fs::read(&path).unwrap());
 }

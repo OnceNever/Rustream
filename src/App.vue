@@ -57,11 +57,16 @@ function status(s:Phase){return ({active:'下载中',waiting:'排队中',held:'�
 function size(n:number){const units=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+units[i]}
 function seconds(n:number){const s=Math.floor(n);return [Math.floor(s/3600),Math.floor(s/60)%60,s%60].map(x=>String(x).padStart(2,'0')).join(':')}
 function waitPosition(j:Job){return waiting.value.findIndex(k=>k.ticket.id===j.ticket.id)+1}
-function jobStage(j:Job){if(j.stopping)return '正在取消';if(j.state==='active')return j.progress.idleSeconds>=12&&j.progress.stage==='下载中'?'等待分片 '+j.progress.idleSeconds+' 秒':j.progress.stage||'准备中';return j.state==='waiting'&&waitPosition(j)===1?'下一位':status(j.state)}
+function jobStage(j:Job){if(j.stopping)return '正在取消';if(j.state==='waiting'&&j.progress.parts)return '等待续传';if(j.state==='active')return j.progress.idleSeconds>=12&&j.progress.stage==='下载中'?'等待分片 '+j.progress.idleSeconds+' 秒':j.progress.stage||'准备中';return j.state==='waiting'&&waitPosition(j)===1?'下一位':status(j.state)}
 function jobRate(j:Job){if(j.state==='waiting')return '第 '+waitPosition(j)+' 位';if(j.state==='active'){if(j.progress.stage==='合并中')return 'FFmpeg';if(j.progress.speed>0)return size(j.progress.speed)+'/s';return '等待数据'}return j.ticket.time?.slice(11,16)||''}
 function primaryLabel(j:Job){return ({active:'取消',waiting:waitPosition(j)>1?'置顶':'暂停',held:'继续',done:'目录',failed:'重试',cancelled:'重试'})[j.state]}
 async function primary(j:Job){if(j.state==='active')await task('cancel',j);else if(j.state==='waiting')waitPosition(j)>1?await task('reorder',j,{movement:-99999}):await task('hold',j);else if(j.state==='held')await task('hold',j);else if(j.state==='done')await openPath(j.ticket.saveDir);else await task('retry',j)}
-async function task(cmd:string,j:Job,args:Record<string,unknown>={}){menu.value=null;await run(cmd,{id:j.ticket.id,...args})}
+async function task(cmd:string,j:Job,args:Record<string,unknown>={}){menu.value=null
+  if(cmd==='cancel'||(cmd==='remove'&&j.state==='failed')){
+    const action=cmd==='cancel'?'取消任务':'移除任务'
+    if(!await confirmBox(action,j.ticket.fileName+' 已完成 '+j.progress.parts+' 片。'+action+'会删除此任务的分片缓存。',action+'并删除缓存'))return
+  }
+  await run(cmd,{id:j.ticket.id,...args})}
 async function setLimit(n:number){if(n>=1&&n<=5)await run('set_concurrent',{n})}
 const speedSamples=ref<number[]>([])
 const chart=computed(()=>{const a=speedSamples.value,max=Math.max(1,...a);return a.map((n,i)=>(i*3)+','+(30-26*n/max)).join(' ')})
@@ -132,9 +137,10 @@ const menu=ref<{x:number;y:number;job?:Job;entry?:HistoryEntry;index?:number}|nu
 function showMenu(e:MouseEvent,j?:Job,h?:HistoryEntry,index?:number){e.preventDefault();e.stopPropagation();const x=Math.min(e.clientX,window.innerWidth-216);const y=Math.min(e.clientY,window.innerHeight-365);menu.value={x:Math.max(8,x),y:Math.max(8,y),job:j,entry:h,index}}
 const menuTicket=computed(()=>menu.value?.job?.ticket??menu.value?.entry?.ticket)
 const menuOutput=computed(()=>menu.value?.job?.outputFile??menu.value?.entry?.outputFile??'')
+function showProgress(j:Job){return j.state==='active'||(j.progress.parts>0&&['held','waiting','failed'].includes(j.state))}
 const diagnostic=ref<string|null>(null)
 const diagnosticJob=computed(()=>jobs.value.find(j=>j.ticket.id===diagnostic.value))
-const diagnosticText=computed(()=>{const j=diagnosticJob.value;if(!j)return '';return [j.ticket.fileName,jobStage(j)+'   '+jobRate(j),'耗时 '+seconds(j.progress.elapsedSeconds),'分片 '+j.progress.parts+'/'+j.progress.totalParts+'   已接收 '+size(j.progress.bytes),'重试 '+j.progress.retries+' 次    超时 '+j.progress.timeouts+' 次',j.error||j.progress.message].filter(Boolean).join('\n')})
+const diagnosticText=computed(()=>{const j=diagnosticJob.value;if(!j)return '';return [j.ticket.fileName,jobStage(j)+'   '+jobRate(j),'耗时 '+seconds(j.progress.elapsedSeconds),'分片 '+j.progress.parts+'/'+j.progress.totalParts+'   已完成 '+size(j.progress.bytes),'复用 '+j.progress.reused+' 片    本次下载 '+(j.progress.parts-j.progress.reused)+' 片    损坏 '+j.progress.damaged+' 片','重试 '+j.progress.retries+' 次    超时 '+j.progress.timeouts+' 次',j.error||j.progress.message].filter(Boolean).join('\n')})
 const testUrl=ref(''),testResult=ref(''),testing=ref(false),saving=ref(false)
 async function testApi(){
   if(!draft.value||testing.value)return
@@ -157,7 +163,7 @@ function decide(value:boolean){const resolve=answerPrompt;answerPrompt=null;prom
 const closing=ref(false)
 async function onClose(){
   if(closing.value)return
-  if(active.value.length&&!await confirmBox('保存并退出','正在下载的任务会停止。下次启动可恢复队列，但需要重新开始未完成的下载。','保存并退出'))return
+  if(active.value.length&&!await confirmBox('保存并退出','已完成的分片会保留。下次点击「启动队列」时，将校验缓存并继续下载剩余分片。','保存并退出'))return
   closing.value=true
   try{await invoke('quit_confirmed')}catch(e){closing.value=false;showToast(pretty(e))}
 }
@@ -188,7 +194,7 @@ onUnmounted(()=>{clearInterval(poll);clearTimeout(toastTimer);window.removeEvent
           <div ref="taskScroll" class="task-scroll" v-if="list.length" @scroll="scrolled"><div :style="{height:visibleStart*rowHeight+'px'}"></div>
             <article v-for="j in visibleJobs" :key="j.ticket.id" class="task-row" :class="j.state" @contextmenu="showMenu($event,j)" @dblclick="j.outputFile&&openPath(j.outputFile)">
               <div class="task-icon">{{j.state==='done'?'✓':j.state==='failed'?'!':j.state==='active'?'↓':j.state==='held'?'Ⅱ':j.state==='cancelled'?'×':'◷'}}</div>
-              <div class="task-detail"><div class="task-title"><b :title="j.ticket.fileName">{{j.ticket.fileName}}</b><span v-if="j.state==='active'" class="task-percent">{{j.progress.percent.toFixed(1)}}%</span></div><div v-if="j.state==='active'" class="bar"><i :style="{width:j.progress.percent+'%'}"></i></div><p :title="j.error||j.ticket.saveDir">{{j.error||(j.state==='active'?j.ticket.lineName+' · '+j.progress.parts+'/'+j.progress.totalParts+' 片 · '+size(j.progress.bytes):j.ticket.lineName+' · '+j.ticket.saveDir)}}</p></div>
+              <div class="task-detail"><div class="task-title"><b :title="j.ticket.fileName">{{j.ticket.fileName}}</b><span v-if="showProgress(j)" class="task-percent">{{j.progress.percent.toFixed(1)}}%</span></div><div v-if="showProgress(j)" class="bar"><i :style="{width:j.progress.percent+'%'}"></i></div><p :title="j.error||j.ticket.saveDir">{{j.error||(showProgress(j)?j.ticket.lineName+' · '+j.progress.parts+'/'+j.progress.totalParts+' 片 · '+size(j.progress.bytes):j.ticket.lineName+' · '+j.ticket.saveDir)}}</p></div>
               <div class="task-status"><span>{{jobStage(j)}}</span><small>{{jobRate(j)}}</small></div><div class="task-actions"><button :disabled="j.stopping" @click="primary(j)">{{primaryLabel(j)}}</button><button class="ghost square" @click="showMenu($event,j)" aria-label="更多操作">⋯</button></div>
             </article><div :style="{height:(list.length-visibleEnd)*rowHeight+'px'}"></div>
           </div>
@@ -222,7 +228,7 @@ onUnmounted(()=>{clearInterval(poll);clearTimeout(toastTimer);window.removeEvent
         <div class="settings-scroll">
           <template v-if="settingTab==='api'"><div class="panel form"><h2>请求配置</h2><label>接口地址<input v-model="draft.api.endpoint" placeholder="https://your-api.com/parse"/></label><div class="fields"><label>请求方式<select v-model="draft.api.method"><option>POST_FORM</option><option>POST_JSON</option><option>GET</option></select></label><label>URL 参数名<input v-model="draft.api.urlParam"/></label></div><div class="fields"><label>附加参数 · 每行 key=value<textarea v-model="draft.api.extraParams"/></label><label>请求头 · 每行 Key: Value<textarea v-model="draft.api.headers"/></label></div><label>请求超时（秒）<input type="number" min="1" max="600" v-model.number="draft.api.timeoutSeconds"/></label></div><div class="panel form"><h2>返回字段</h2><div class="fields"><label>线路数组路径<input v-model="draft.api.itemsPath"/></label><label>名称字段<input v-model="draft.api.nameField"/></label></div><div class="fields"><label>地址字段<input v-model="draft.api.urlField"/></label><label>时长字段<input v-model="draft.api.durationField"/></label></div><div class="fields"><label>状态码路径（留空跳过）<input v-model="draft.api.codePath"/></label><label>成功值<input v-model="draft.api.codeValue"/></label></div><label>测试页面链接<div class="inline"><input class="grow" v-model="testUrl" placeholder="测试用合法视频地址"/><button :disabled="testing" @click="testApi">测试解析</button></div></label><p class="mint wrap">{{testResult}}</p></div></template>
           <div v-else-if="settingTab==='download'" class="panel form"><h2>下载引擎与存储</h2><p class="hint">原生 HLS 引擎，无需 N_m3u8DL。FFmpeg 仅用于本地无损封装。</p><label>FFmpeg 程序<div class="inline"><input class="grow" v-model="draft.downloader.ffmpegPath"/><button @click="browse('ffmpeg')">浏览</button></div></label><label>默认保存目录<div class="inline"><input class="grow" v-model="draft.downloader.saveDir"/><button @click="browse('defaultDir')">浏览</button></div></label><div class="fields"><label>分片线程预算（1–128）<input type="number" min="1" max="128" v-model.number="draft.downloader.threads"/></label><label>分片超时（秒）<input type="number" min="1" max="600" v-model.number="draft.downloader.timeout"/></label></div><label>分片失败重试（0–10）<input type="number" min="0" max="10" v-model.number="draft.downloader.retries"/></label><label>媒体请求头 · 每行 Key: Value<textarea v-model="draft.downloader.mediaHeaders" placeholder="Referer: https://example.com/"/></label><p class="hint">解析接口请求头与媒体请求头相互独立。Cookie、Authorization 仅发送给媒体地址的同源请求。</p><label class="check"><input type="checkbox" v-model="draft.downloader.autoOpenFolder"/>下载完成后打开文件夹</label></div>
-          <div v-else class="panel about"><div class="brand large-brand"><div class="brand-mark">R</div><div><strong>Rustream {{ appVersion }}</strong><small>原生 Rust HLS 下载器</small></div></div><p>Rust 原生并发下载，FFmpeg 无损封装。仅下载你有权保存的内容。</p><p>支持已结束的 HLS 点播清单、TS / fMP4、普通 AES-128（合法授权密钥），不支持 DRM 或直播录制。</p><p>未完成任务可在重启后恢复排队，分片级断点续传尚不支持。</p><p>配置、历史和队列可能包含私密链接和请求头，请妥善保管。</p><p>数据目录：{{snap.dataDir}}</p><button @click="openPath(snap.dataDir)">打开数据目录</button><p class="muted">Ctrl + N 新建任务 · Ctrl + F 搜索历史 · Esc 取消解析</p></div>
+          <div v-else class="panel about"><div class="brand large-brand"><div class="brand-mark">R</div><div><strong>Rustream {{ appVersion }}</strong><small>原生 Rust HLS 下载器</small></div></div><p>Rust 原生并发下载，FFmpeg 无损封装。仅下载你有权保存的内容。</p><p>支持已结束的 HLS 点播清单、TS / fMP4、普通 AES-128（合法授权密钥），不支持 DRM 或直播录制。</p><p>重启后点击「启动队列」即可续传。已完成的分片通过校验后会自动跳过。</p><p>配置、历史和队列可能包含私密链接和请求头，请妥善保管。</p><p>数据目录：{{snap.dataDir}}</p><button @click="openPath(snap.dataDir)">打开数据目录</button><p class="muted">Ctrl + N 新建任务 · Ctrl + F 搜索历史 · Esc 取消解析</p></div>
         </div>
       </section>
     </main>
